@@ -124,6 +124,31 @@ final class Backend: ObservableObject {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
+    nonisolated static func osaQuote(_ s: String) -> String {
+        let escaped = s.replacingOccurrences(of: "\\", with: "\\\\")
+                       .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"" + escaped + "\""
+    }
+
+    static func runOsaAdmin(_ script: String) -> (Int32, String) {
+        let osa = "do shell script " + Backend.osaQuote(script) + " with administrator privileges"
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", osa]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let out = String(data: data, encoding: .utf8) ?? ""
+            return (p.terminationStatus, out)
+        } catch {
+            return (1, error.localizedDescription)
+        }
+    }
+
     func pyScript(_ name: String, _ args: [String] = []) async -> (Int32, String) {
         let a = args.map(Backend.q).joined(separator: " ")
         let cmd = "cd \(Backend.q(Paths.scriptsDir)) && \(Paths.python) \(Backend.q(name)) \(a)"
@@ -208,13 +233,9 @@ extension Backend {
         busy = true
         usbMsg = "① 准备后台服务…"
         await startServices(silent: true)
-        usbMsg = "② 只写末 512 字节到 \(selectedDisk)，请输入系统密码…"
-        let py = "\(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --device \(Backend.q(selectedDisk)) --ips \(Backend.q(ip)) --yes"
-        let script = "cd \(Backend.q(Paths.scriptsDir)) && " + py
-        let osa = "do shell script \(Backend.q(script)) with administrator privileges"
-        let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
+        usbMsg = "② 只写末 512 字节到 \(selectedDisk)，正在授权写入…"
+        let (rc, o) = await pyScript("make_usb.py", ["--device", selectedDisk, "--ips", ip, "--yes"])
         busy = false
-        if o.contains("-128") { usbMsg = "已取消写入。"; return }
         if rc == 0 && o.contains("\"ok\": true") {
             usbMsg = "✅ 制作成功：只写末 512 字节，未清空 U 盘。插到车机 USB 口，等 3~5 秒再拔掉。"
         } else {
@@ -224,19 +245,13 @@ extension Backend {
 
     func inspectDisk() async {
         guard !selectedDisk.isEmpty else { usbMsg = "⚠️ 先选择 U 盘"; return }
-        let py = "\(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --inspect \(Backend.q(selectedDisk))"
-        let script = "cd \(Backend.q(Paths.scriptsDir)) && " + py
-        let osa = "do shell script \(Backend.q(script)) with administrator privileges"
-        let (_, o) = Backend.run("osascript -e \(Backend.q(osa))")
+        let (_, o) = await pyScript("make_usb.py", ["--inspect", selectedDisk])
         usbMsg = "扇区检查：\n" + o
     }
 
     func restoreDisk() async {
         guard !selectedDisk.isEmpty else { usbMsg = "⚠️ 先选择 U 盘"; return }
-        let py = "\(Paths.python) \(Backend.q(Paths.scriptsDir + "/make_usb.py")) --restore \(Backend.q(selectedDisk))"
-        let script = "cd \(Backend.q(Paths.scriptsDir)) && " + py
-        let osa = "do shell script \(Backend.q(script)) with administrator privileges"
-        let (_, o) = Backend.run("osascript -e \(Backend.q(osa))")
+        let (_, o) = await pyScript("make_usb.py", ["--restore", selectedDisk])
         usbMsg = "恢复原扇区：\n" + o
     }
 

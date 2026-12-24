@@ -356,20 +356,51 @@ def disk_info(dev: str) -> dict:
     total = int(pl.get('TotalSize') or pl.get('Size') or 0)
     bps = int(pl.get('DeviceBlockSize') or 512)
     model = pl.get('MediaName') or pl.get('IORegistryEntryName') or diskname
-    return dict(node='/dev/' + base, raw='/dev/' + base.replace('disk', 'rdisk'),
+    return dict(node='/dev/' + base, raw='/dev/' + diskname.replace('disk', 'rdisk'),
                 model=str(model).strip(), total_bytes=total, bps=bps,
                 sectors=total // 512)
 
 
 def backup_root() -> str:
-    d = os.path.expanduser('~/Library/Application Support/TeslaRootSSH/backups')
-    os.makedirs(d, exist_ok=True)
-    return d
+    for d in [os.path.expanduser('~/.teslarootssh/backups'), '/tmp/TeslaRootSSH/backups']:
+        try:
+            os.makedirs(d, exist_ok=True)
+            test_file = os.path.join(d, '.write_test')
+            open(test_file, 'w').write('1')
+            os.remove(test_file)
+            return d
+        except Exception:
+            pass
+    return '/tmp'
+
+
+import socket as _socket, array as _array
+
+def _raw_open(path, mode='r+b'):
+    try:
+        return open(path, mode)
+    except (PermissionError, OSError):
+        flags = os.O_RDWR if ('+' in mode or 'w' in mode or 'a' in mode) else os.O_RDONLY
+        p_sock, c_sock = _socket.socketpair(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        cmd = ['/usr/libexec/authopen', '-stdoutpipe', '-o', str(flags), path]
+        proc = _sp.Popen(cmd, stdout=c_sock.fileno())
+        c_sock.close()
+        fds = _array.array('i')
+        msg, ancdata, flg, addr = p_sock.recvmsg(1, _socket.CMSG_SPACE(fds.itemsize))
+        for cmsg_level, cmsg_type, cmsg_data in ancdata:
+            if cmsg_level == _socket.SOL_SOCKET and cmsg_type == _socket.SCM_RIGHTS:
+                fds.frombytes(cmsg_data[:len(cmsg_data) - (len(cmsg_data) % fds.itemsize)])
+                break
+        p_sock.close()
+        proc.wait()
+        if proc.returncode != 0 or not fds:
+            raise PermissionError(f'authopen 授权失败 (代码 {proc.returncode})')
+        return os.fdopen(fds[0], mode)
 
 
 def read_sector(dev: str, lba: int) -> bytes:
     info = disk_info(dev)
-    with open(info['raw'], 'rb') as f:
+    with _raw_open(info['raw'], 'rb') as f:
         f.seek(lba * 512)
         return f.read(512)
 
@@ -380,7 +411,7 @@ def write_tail(dev: str, cmd: bytes):
     N = info['sectors']; lba = N - 2
     sec = build_payload_sector(cmd)
     raw = info['raw']
-    with open(raw, 'r+b') as f:
+    with _raw_open(raw, 'r+b') as f:
         f.seek(lba * 512); orig = f.read(512)
         bname = '%s_LBA%d_%s.bak' % (info['node'].split('/')[-1], lba, time.strftime('%Y%m%d_%H%M%S'))
         open(os.path.join(backup_root(), bname), 'wb').write(orig)
@@ -394,9 +425,9 @@ def write_tail(dev: str, cmd: bytes):
 
 def restore_sector(dev: str, data: bytes):
     info = disk_info(dev); lba = info['sectors'] - 2
-    with open(info['raw'], 'r+b') as f:
+    with _raw_open(info['raw'], 'r+b') as f:
         f.seek(lba * 512); f.write(data); f.flush(); os.fsync(f.fileno())
         f.seek(lba * 512); back = f.read(512)
-    if back != data:
-        raise IOError('恢复回读校验失败')
+        if back != data:
+            raise IOError('恢复回读校验失败')
     return lba

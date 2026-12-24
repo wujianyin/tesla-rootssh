@@ -89,11 +89,17 @@ def make_tail(dev, ips, yes):
         return dict(ok=False, msg='没有候选 IP')
     sec = usbdisk.build_payload_sector(trigger_cmd(ips).encode())
     try:
+        base = usbdisk._base_disk(dev)
+        diskname = base.replace('rdisk', 'disk')
+        subprocess.run(['diskutil', 'unmountDisk', '/dev/' + diskname], capture_output=True)
+    except Exception:
+        pass
+    try:
         r = usbdisk.write_tail(dev, trigger_cmd(ips).encode())
         return dict(ok=True, lba=r['lba'], backup=r['backup'],
                     model=r['info']['model'], sectors=r['info']['sectors'])
-    except PermissionError:
-        return dict(ok=False, msg='需要管理员权限写盘')
+    except PermissionError as e:
+        return dict(ok=False, msg=f'需要管理员/完全磁盘访问权限写盘 ({e})')
     except Exception as e:
         return dict(ok=False, msg=str(e))
 
