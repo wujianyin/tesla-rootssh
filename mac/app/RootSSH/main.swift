@@ -130,7 +130,11 @@ final class Backend: ObservableObject {
     @Published var selectedNic = ""
     @Published var disks: [DiskInfo] = []
     @Published var selectedDisk = ""
-    @Published var qemuMode = false
+    @Published var qemuMode: Bool = UserDefaults.standard.object(forKey: "qemuMode") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(qemuMode, forKey: "qemuMode")
+        }
+    }
     @Published var triggerCmd = ""
     @Published var isCustomCmd = false
     @Published var cmdSource: CmdSource = .defaultGenerated
@@ -793,6 +797,19 @@ struct HomeView: View {
 
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Toggle("QEMU 调试模式", isOn: $backend.qemuMode)
+                                .font(.callout)
+                                .onChange(of: backend.qemuMode) {
+                                    backend.updateDefaultCmdIfNeeded()
+                                    if backend.servicesRunning {
+                                        Task { await backend.startServices() }
+                                    }
+                                }
+                            Text(backend.qemuMode ? "（当前已开启 QEMU 适配：监听 22222 / 2200 / 2221）" : "（当前为特斯拉实车官方标准模式：监听 2222）")
+                                .font(.caption).foregroundStyle(backend.qemuMode ? .blue : .secondary)
+                        }
+
                         HStack(spacing: 10) {
                             Button {
                                 Task { await backend.createUSB() }
