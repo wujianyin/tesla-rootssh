@@ -58,6 +58,12 @@ def agent_listener():
         try:
             conn, addr = server.accept()
             with standby_lock:
+                while len(standby_connections) >= 5:
+                    old = standby_connections.pop(0)
+                    try:
+                        old.close()
+                    except Exception:
+                        pass
                 standby_connections.append(conn)
                 count = len(standby_connections)
             log(f"[+] New agent standby connection from {addr} (Active standby pool: {count})")
@@ -104,7 +110,7 @@ def handle_client(client_sock, client_addr):
     for _ in range(40):
         with standby_lock:
             while standby_connections:
-                candidate = standby_connections.pop(0)
+                candidate = standby_connections.pop()
                 if is_alive(candidate):
                     agent_sock = candidate
                     break
