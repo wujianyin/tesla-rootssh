@@ -5,9 +5,46 @@ import Foundation
 // MARK: - 资源路径
 enum Paths {
     static var scriptsDir: String { Bundle.main.resourcePath.map { $0 + "/scripts" } ?? "" }
-    static let python = "/usr/bin/python3"
     static var vendor: String { scriptsDir + "/_vendor" }
     static var sshKey: String { scriptsDir + "/ssh/id_tesla" }
+
+    static let python: String = {
+        var candidates: [String] = []
+        // 1. 优先读取构建期记录的 Python 运行时路径
+        let recordFile = scriptsDir + "/python_runtime.txt"
+        if let content = try? String(contentsOfFile: recordFile, encoding: .utf8) {
+            let p = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !p.isEmpty { candidates.append(p) }
+        }
+        // 2. 依次加入常用 Python 候选路径（包含 3.14/3.13/3.12/3.11 以及 Homebrew）
+        candidates += [
+            "/opt/homebrew/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/3.11/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3"
+        ]
+
+        // 3. 智能验证：检测哪个 Python 能真正成功加载 _vendor 中的 asyncssh（防止 C 扩展 ABI 错配）
+        for c in candidates {
+            guard FileManager.default.isExecutableFile(atPath: c) else { continue }
+            let testCmd = "PYTHONPATH=\(Backend.q(vendor)) \(Backend.q(c)) -c 'import asyncssh' 2>/dev/null"
+            let (rc, _) = Backend.run(testCmd)
+            if rc == 0 {
+                return c
+            }
+        }
+
+        // 4. 兜底保障
+        for c in candidates {
+            if FileManager.default.isExecutableFile(atPath: c) {
+                return c
+            }
+        }
+        return "/usr/bin/python3"
+    }()
 }
 
 // MARK: - 数据模型
@@ -24,12 +61,14 @@ struct DiskInfo: Decodable, Identifiable {
     let size_gb: Double?
     let bps: Int?
     let lba: Int?
+    let writable: Bool?
     var id: String { device }
     var label: String {
         let m = model ?? "外接盘"
         let gb = size_gb.map { String(format: "%.1f GB", $0) } ?? "?"
         let sec = sectors.map { "\($0) 扇区" } ?? "?"
-        return "\(device) | \(m) | \(gb) | \(sec)"
+        let ro = (writable == false) ? " [只读设备/不可写]" : ""
+        return "\(device) | \(m) | \(gb) | \(sec)\(ro)"
     }
 }
 
@@ -56,6 +95,19 @@ struct FileEntry: Decodable, Identifiable {
     var id: String { path }
 }
 
+struct InspectDiskResult: Decodable {
+    let ok: Bool?
+    let device: String?
+    let model: String?
+    let lba: Int?
+    let total_sectors: Int?
+    let has_cmd: Bool?
+    let empty: Bool?
+    let cmd: String?
+    let hex: String?
+    let msg: String?
+}
+
 // MARK: - 后端
 @MainActor
 final class Backend: ObservableObject {
@@ -67,13 +119,83 @@ final class Backend: ObservableObject {
     @Published var statusLine = "未启动"
     @Published var logs = "（暂无日志）"
 
+    enum CmdSource: Equatable {
+        case defaultGenerated
+        case readFromDisk(device: String)
+        case manuallyCustomized
+    }
+
     // 网卡 / 磁盘
     @Published var nics: [NicInfo] = []
     @Published var selectedNic = ""
     @Published var disks: [DiskInfo] = []
     @Published var selectedDisk = ""
+    @Published var qemuMode = false
+    @Published var triggerCmd = ""
+    @Published var isCustomCmd = false
+    @Published var cmdSource: CmdSource = .defaultGenerated
     @Published var usbMsg = ""
     @Published var busy = false
+
+    func defaultCmd(ip: String? = nil, qemu: Bool? = nil) -> String {
+        let currentIp = ip ?? (selectedNic.isEmpty ? (nics.first?.ip ?? "") : selectedNic)
+        let isQemu = qemu ?? qemuMode
+        let targetIp = currentIp.isEmpty ? "192.168.x.x" : currentIp
+        if isQemu {
+            return "/usr/bin/systemd-run /bin/sh -c 'for p in /media/*/fixip_qemu.sh /run/media/*/*/fixip_qemu.sh; do [ -f \"$p\" ] && sh \"$p\" && exit 0; done; curl -fsS -m 8 http://\(targetIp):8000/fixip_qemu.sh | sh'"
+        } else {
+            return "/bin/sh -c 'for H in \(targetIp); do curl -fsS -m 3 -o /home/tesla/fixip.sh http://$H:8000/fixip.sh && break; done; chmod 755 /home/tesla/fixip.sh && sh /home/tesla/fixip.sh'"
+        }
+    }
+
+    func updateDefaultCmdIfNeeded(force: Bool = false) {
+        let def = defaultCmd()
+        if force || !isCustomCmd || triggerCmd.isEmpty {
+            triggerCmd = def
+            isCustomCmd = false
+            cmdSource = .defaultGenerated
+        }
+    }
+
+    func resetTriggerCmd() {
+        triggerCmd = defaultCmd()
+        isCustomCmd = false
+        cmdSource = .defaultGenerated
+    }
+
+    func inspectSelectedDiskCmd(quiet: Bool = false) async {
+        guard !selectedDisk.isEmpty else { return }
+        let (rc, o) = await pyScript("make_usb.py", ["--inspect", selectedDisk])
+        guard rc == 0, let d = o.data(using: .utf8),
+              let res = try? JSONDecoder().decode(InspectDiskResult.self, from: d) else {
+            return
+        }
+        if res.has_cmd == true, let existingCmd = res.cmd, !existingCmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let extracted = existingCmd.trimmingCharacters(in: .whitespacesAndNewlines)
+            triggerCmd = extracted
+            isCustomCmd = true
+            cmdSource = .readFromDisk(device: selectedDisk)
+            if !quiet {
+                usbMsg = "ℹ️ 已自动读取 \(selectedDisk) 原有扇区触发命令（LBA \(res.lba ?? 0)），已呈现于编辑框。"
+            }
+        } else {
+            if case .readFromDisk = cmdSource {
+                resetTriggerCmd()
+            } else if !isCustomCmd {
+                updateDefaultCmdIfNeeded()
+            }
+        }
+    }
+
+    var payloadByteCount: Int {
+        let prefix = "Intel Raid ISM Cfg Sig. \nE:REMOVE_CMD="
+        let cmdData = triggerCmd.data(using: .utf8) ?? Data()
+        return prefix.utf8.count + cmdData.count + 1
+    }
+
+    var isPayloadOverLimit: Bool {
+        payloadByteCount > 512
+    }
 
     // 配置页
     @Published var cfg: CfgDump?
@@ -130,7 +252,7 @@ final class Backend: ObservableObject {
         return "\"" + escaped + "\""
     }
 
-    static func runOsaAdmin(_ script: String) -> (Int32, String) {
+    nonisolated static func runOsaAdmin(_ script: String) -> (Int32, String) {
         let osa = "do shell script " + Backend.osaQuote(script) + " with administrator privileges"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -146,6 +268,15 @@ final class Backend: ObservableObject {
             return (p.terminationStatus, out)
         } catch {
             return (1, error.localizedDescription)
+        }
+    }
+
+    static func runOsaAdminAsync(_ script: String) async -> (Int32, String) {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let res = Backend.runOsaAdmin(script)
+                continuation.resume(returning: res)
+            }
         }
     }
 
@@ -178,16 +309,21 @@ final class Backend: ObservableObject {
         stopServices(quiet: true)
         _ = await pyScript("make_fixip.py", ["--nics", selectedNic])
         agentProc = launch("agent_server.py")
-        revProc = launch("rev_ssh_server.py")
+        if qemuMode {
+            revProc = launch("ssh_bridge_server.py")
+            statusLine = "后台服务已就绪（QEMU 调试模式）：HTTP 8000 / 桥接 22222 / 2200"
+        } else {
+            revProc = launch("rev_ssh_server.py")
+            statusLine = "后台服务已就绪（实车标准模式）：HTTP 8000 / 反向 SSH 2222"
+        }
         servicesRunning = true
-        statusLine = "后台服务已就绪：HTTP 8000 / 反向 SSH 2222"
         refreshStatus()
     }
 
     func stopServices(quiet: Bool = false) {
         agentProc?.terminate(); agentProc = nil
         revProc?.terminate(); revProc = nil
-        _ = Backend.run("pkill -f agent_server.py; pkill -f rev_ssh_server.py")
+        _ = Backend.run("pkill -f agent_server.py; pkill -f rev_ssh_server.py; pkill -f ssh_bridge_server.py")
         servicesRunning = false
         if !quiet { statusLine = "已停止后台服务" }
         refreshStatus()
@@ -196,7 +332,8 @@ final class Backend: ObservableObject {
     func refreshStatus() {
         let (_, o1) = Backend.run("lsof -nP -iTCP:8000 -sTCP:LISTEN 2>/dev/null | grep -c Python")
         httpUp = (Int(o1.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) > 0
-        let (_, o2) = Backend.run("lsof -nP -iTCP:2222 -sTCP:LISTEN 2>/dev/null | grep -c Python")
+        let port = qemuMode ? "22222" : "2222"
+        let (_, o2) = Backend.run("lsof -nP -iTCP:\(port) -sTCP:LISTEN 2>/dev/null | grep -c Python")
         sshUp = (Int(o2.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0) > 0
         let (rc3, _) = Backend.run("nc -z -G 1 127.0.0.1 2200 2>/dev/null")
         tunnelUp = (rc3 == 0)
@@ -213,6 +350,7 @@ extension Backend {
         if selectedNic.isEmpty || !arr.contains(where: { $0.ip == selectedNic }) {
             selectedNic = arr.first(where: { $0.ip == arr.first?.ip })?.ip ?? (arr.first?.ip ?? "")
         }
+        updateDefaultCmdIfNeeded()
     }
 
     func refreshDisks() async {
@@ -223,6 +361,9 @@ extension Backend {
         if !arr.contains(where: { $0.device == selectedDisk }) {
             selectedDisk = arr.first?.device ?? ""
         }
+        if !selectedDisk.isEmpty {
+            await inspectSelectedDiskCmd(quiet: true)
+        }
     }
 
     // MARK: 一键制作 U 盘并启动 SSH
@@ -230,14 +371,42 @@ extension Backend {
         guard !selectedDisk.isEmpty else { usbMsg = "⚠️ 先选择 U 盘（点“刷新 U 盘”）"; return }
         let ip = selectedNic.isEmpty ? (nics.first?.ip ?? "") : selectedNic
         guard !ip.isEmpty else { usbMsg = "⚠️ 未探测到电脑 IP，请检查网络"; return }
+        if isPayloadOverLimit {
+            usbMsg = "❌ 命令过长：当前扇区载荷 \(payloadByteCount) 字节，超过了扇区上限 512 字节，请缩减命令后重试。"
+            return
+        }
         busy = true
         usbMsg = "① 准备后台服务…"
         await startServices(silent: true)
         usbMsg = "② 只写末 512 字节到 \(selectedDisk)，正在授权写入…"
-        let (rc, o) = await pyScript("make_usb.py", ["--device", selectedDisk, "--ips", ip, "--yes"])
+        var args = ["--device", selectedDisk, "--ips", ip, "--yes"]
+        if qemuMode { args.append("--qemu") }
+        let trimmedCmd = triggerCmd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCmd.isEmpty {
+            args += ["--cmd", trimmedCmd]
+        }
+        var (rc, o) = await pyScript("make_usb.py", args)
+        if rc != 0 || !o.contains("\"ok\": true") {
+            if o.contains("authopen") || o.contains("权限") || o.contains("Permission") {
+                usbMsg = "② 正在请求系统管理员权限写入 \(selectedDisk)，请在弹窗中确认密码…"
+                let pyCmd = "cd \(Backend.q(Paths.scriptsDir)) && PYTHONPATH=\(Backend.q(Paths.vendor)) \(Backend.q(Paths.python)) make_usb.py " + args.map(Backend.q).joined(separator: " ")
+                let (rcOsa, oOsa) = await Backend.runOsaAdminAsync(pyCmd)
+                if rcOsa == 0 && oOsa.contains("\"ok\": true") {
+                    rc = rcOsa
+                    o = oOsa
+                } else if oOsa.contains("-128") || oOsa.contains("User canceled") {
+                    usbMsg = "⚠️ 已取消管理员授权，制作已中止。"
+                    busy = false
+                    return
+                } else if !oOsa.isEmpty {
+                    o = oOsa
+                }
+            }
+        }
         busy = false
         if rc == 0 && o.contains("\"ok\": true") {
-            usbMsg = "✅ 制作成功：只写末 512 字节，未清空 U 盘。插到车机 USB 口，等 3~5 秒再拔掉。"
+            let modeDesc = isCustomCmd ? "（自定义命令模式）" : (qemuMode ? "（QEMU 适配模式）" : "（特斯拉真车官方标准模式）")
+            usbMsg = "✅ 制作成功 \(modeDesc)：只写末 512 字节，未清空 U 盘。插到车机 USB 口，等 3~5 秒再拔掉。"
         } else {
             usbMsg = "❌ 制作失败：\n\(o.suffix(300))"
         }
@@ -245,13 +414,29 @@ extension Backend {
 
     func inspectDisk() async {
         guard !selectedDisk.isEmpty else { usbMsg = "⚠️ 先选择 U 盘"; return }
-        let (_, o) = await pyScript("make_usb.py", ["--inspect", selectedDisk])
+        let (rc, o) = await pyScript("make_usb.py", ["--inspect", selectedDisk])
         usbMsg = "扇区检查：\n" + o
+        if rc == 0, let d = o.data(using: .utf8),
+           let res = try? JSONDecoder().decode(InspectDiskResult.self, from: d),
+           res.has_cmd == true, let cmd = res.cmd, !cmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            triggerCmd = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
+            isCustomCmd = true
+            cmdSource = .readFromDisk(device: selectedDisk)
+        }
     }
 
     func restoreDisk() async {
         guard !selectedDisk.isEmpty else { usbMsg = "⚠️ 先选择 U 盘"; return }
-        let (_, o) = await pyScript("make_usb.py", ["--restore", selectedDisk])
+        var (rc, o) = await pyScript("make_usb.py", ["--restore", selectedDisk])
+        if rc != 0 || !o.contains("\"ok\": true") {
+            if o.contains("authopen") || o.contains("权限") || o.contains("Permission") {
+                let pyCmd = "cd \(Backend.q(Paths.scriptsDir)) && PYTHONPATH=\(Backend.q(Paths.vendor)) \(Backend.q(Paths.python)) make_usb.py --restore \(Backend.q(selectedDisk))"
+                let (rcOsa, oOsa) = await Backend.runOsaAdminAsync(pyCmd)
+                if rcOsa == 0 {
+                    o = oOsa
+                }
+            }
+        }
         usbMsg = "恢复原扇区：\n" + o
     }
 
@@ -517,7 +702,7 @@ struct HomeView: View {
                 } label: { Label("1. 电脑网络（车机必须和电脑在同一个 Wi-Fi）", systemImage: "wifi") }
 
                 GroupBox {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text("U 盘").frame(width: 44, alignment: .leading)
                             Picker("", selection: $backend.selectedDisk) {
@@ -528,9 +713,80 @@ struct HomeView: View {
                         }
                         Text("目标 LBA = \(curDisk?.lba.map(String.init) ?? "—")（总扇区 \(curDisk?.sectors.map(String.init) ?? "—") - 2），只写末尾 512 字节，不会清空文件")
                             .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
-                        HStack(spacing: 10) {
+                        HStack(spacing: 12) {
                             Button("扇区检查") { Task { await backend.inspectDisk() } }
                             Button("恢复 U 盘原扇区") { Task { await backend.restoreDisk() } }
+                            Spacer()
+                            Toggle("QEMU 调试模式（实车请勿开启）", isOn: $backend.qemuMode)
+                                .font(.callout)
+                                .onChange(of: backend.qemuMode) {
+                                    backend.updateDefaultCmdIfNeeded()
+                                }
+                        }
+
+                        Divider().padding(.vertical, 2)
+
+                        // 扇区触发命令展示与自定义修改
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Label("扇区触发命令 (E:REMOVE_CMD)", systemImage: "terminal")
+                                    .font(.subheadline).bold()
+                                switch backend.cmdSource {
+                                case .readFromDisk(let dev):
+                                    Text("[已读取 \(dev) 原有命令]")
+                                        .font(.caption).bold().foregroundStyle(.green)
+                                case .manuallyCustomized:
+                                    Text("[已手动自定义]")
+                                        .font(.caption).bold().foregroundStyle(.orange)
+                                case .defaultGenerated:
+                                    Text("[默认联动]")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text("扇区载荷: \(backend.payloadByteCount) / 512 字节")
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(backend.isPayloadOverLimit ? .red : .secondary)
+                                Button("重置为默认命令") {
+                                    backend.resetTriggerCmd()
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                                .disabled(backend.cmdSource == .defaultGenerated && !backend.isCustomCmd)
+                            }
+
+                            TextEditor(text: Binding(
+                                get: { backend.triggerCmd },
+                                set: {
+                                    backend.triggerCmd = $0
+                                    backend.isCustomCmd = true
+                                    backend.cmdSource = .manuallyCustomized
+                                }
+                            ))
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(height: 46)
+                            .padding(2)
+                            .background(Color(nsColor: .textBackgroundColor).opacity(0.6))
+                            .cornerRadius(4)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4)
+                                    .stroke(backend.isPayloadOverLimit ? Color.red : Color.secondary.opacity(0.3), lineWidth: 1)
+                            )
+
+                            if backend.isPayloadOverLimit {
+                                Text("⚠️ 命令超出单扇区 512 字节上限（超额 \(backend.payloadByteCount - 512) 字节），请适当精简命令！")
+                                    .font(.caption).foregroundStyle(.red)
+                            } else {
+                                Text("提示：拔盘时车机 udev 将以 root 权限执行此命令；选择 U 盘或刷新时会自动读出盘上原有命令，亦可随时编辑微调。")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+
+                            if curDisk?.writable == false {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                                    Text("当前设备为只读介质（如虚拟光盘或只读挂载设备），无法写入。请插入可读写的普通 U 盘后重试。")
+                                        .font(.caption).foregroundStyle(.orange)
+                                }
+                            }
                         }
                     }.padding(4)
                 } label: { Label("2. 专用 U 盘（只写末尾 N-2 扇区，不会清空现有文件）", systemImage: "sdcard") }
@@ -542,7 +798,7 @@ struct HomeView: View {
                                 Task { await backend.createUSB() }
                             } label: { Label("一键制作 U 盘并启动 SSH", systemImage: "bolt.fill").frame(minWidth: 180) }
                             .buttonStyle(.borderedProminent).controlSize(.large)
-                            .disabled(backend.busy || backend.selectedDisk.isEmpty)
+                            .disabled(backend.busy || backend.selectedDisk.isEmpty || backend.isPayloadOverLimit || backend.triggerCmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || curDisk?.writable == false)
 
                             Button("只启动 SSH 通道") { Task { await backend.startServices() } }
                                 .controlSize(.large)
@@ -576,9 +832,19 @@ struct HomeView: View {
         }
         .onAppear {
             backend.refreshLogs()
+            backend.updateDefaultCmdIfNeeded()
+            if !backend.selectedDisk.isEmpty {
+                Task { await backend.inspectSelectedDiskCmd(quiet: true) }
+            }
             timer = Timer.scheduledTimer(withTimeInterval: 1.8, repeats: true) { _ in
                 Task { @MainActor in backend.refreshLogs() }
             }
+        }
+        .onChange(of: backend.selectedNic) {
+            backend.updateDefaultCmdIfNeeded()
+        }
+        .onChange(of: backend.selectedDisk) {
+            Task { await backend.inspectSelectedDiskCmd() }
         }
         .onDisappear { timer?.invalidate() }
     }

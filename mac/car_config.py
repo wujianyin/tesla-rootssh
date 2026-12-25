@@ -19,7 +19,7 @@ from datetime import datetime
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 CATALOG = os.path.join(ROOT, "catalog.tsv")
-BACKUP = os.path.expanduser("~/Library/Application Support/TeslaRootSSH/backups")
+BACKUP = os.path.expanduser("~/.teslarootssh/backups")
 SSH_KEY = os.path.join(ROOT, "ssh", "id_tesla")
 SSH_PORT = "2200"
 

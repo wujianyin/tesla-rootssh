@@ -33,6 +33,16 @@ class H(BaseHTTPRequestHandler):
             b = (ROOT / 'fixip.sh').read_bytes()
             self._send(200, b)
             log(f'GET /fixip.sh -> {len(b)}B')
+        elif self.path.startswith('/fixip_qemu.sh'):
+            target = ROOT / 'fixip_qemu.sh'
+            if not target.exists():
+                target = ROOT / 'fixip.sh'
+            b = target.read_bytes()
+            self._send(200, b)
+            log(f'GET /fixip_qemu.sh -> {len(b)}B')
+        elif self.path.startswith('/callback'):
+            log(f'CALLBACK: {self.path}')
+            self._send(200, b'ok')
         else:
             self._send(404)
     def do_POST(self):
