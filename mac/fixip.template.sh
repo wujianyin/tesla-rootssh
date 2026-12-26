@@ -102,5 +102,23 @@ else
 fi
 sleep 1
 log "sshd2222=$(ss -lnt 2>/dev/null | grep ':2222 ' | head -1)"
+
+# 自动扫描并一次性拉起 /home/tesla/rootautorun 目录下的所有特权扩展脚本
+AUTORUN_DIR="/home/tesla/rootautorun"
+if [ -d "$AUTORUN_DIR" ]; then
+  log "found rootautorun dir, executing extension scripts..."
+  for script in "$AUTORUN_DIR"/*.sh; do
+    if [ -f "$script" ]; then
+      chmod +x "$script" 2>/dev/null || true
+      log "launching autorun script: $script"
+      if command -v systemd-run >/dev/null 2>&1; then
+        systemd-run /bin/sh -c "/bin/sh '$script' > '${script}.log' 2>&1" || /bin/sh "$script" > "${script}.log" 2>&1
+      else
+        /bin/sh "$script" > "${script}.log" 2>&1
+      fi
+    fi
+  done
+fi
+
 log "done $(date)"
 exit 0
